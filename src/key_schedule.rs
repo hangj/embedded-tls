@@ -7,8 +7,13 @@ pub type HashOutput<CipherSuite> = <<CipherSuite as TlsCipherSuite>::Hash as Tls
 pub type KeyArray<CipherSuite> = <<CipherSuite as TlsCipherSuite>::Cipher as TlsAead>::Key;
 pub type IvArray = [u8; NONCE_LEN];
 
-// longest label is 12b -> buf <= 2 + 1 + 6 + longest + 1 + hash_out = hash_out + 22
-const LABEL_BUFFER_LEN: usize = 48 + 22;
+const LABEL_BUFFER_LEN: usize = if cfg!(not(feature = "exporter")) {
+    // longest label is 12b -> buf <= 2 + 1 + 6 + longest + 1 + hash_out = hash_out + 22.
+    48 + 22
+} else {
+    // Exporter labels are chosen by the caller (e.g. "EXPORTER-network-time-security" is 30 bytes), so allow 40 more.
+    48 + 22 + 40
+};
 
 enum Secret<CipherSuite>
 where
@@ -37,7 +42,7 @@ where
     fn expand_label(
         &self,
         label: &[u8],
-        context_type: ContextType<CipherSuite>,
+        context_type: &ContextType<CipherSuite>,
         okm: &mut [u8],
     ) -> Result<(), TlsError> {
         let mut hkdf_label = heapless::Vec::<u8, LABEL_BUFFER_LEN>::new();
@@ -79,7 +84,7 @@ where
     fn expand_label_hash(
         &self,
         label: &[u8],
-        context_type: ContextType<CipherSuite>,
+        context_type: &ContextType<CipherSuite>,
     ) -> Result<HashOutput<CipherSuite>, TlsError> {
         let mut out = HashOutput::<CipherSuite>::zeroed();
         self.expand_label(label, context_type, out.as_mut())?;
@@ -115,13 +120,13 @@ where
     fn derive_secret(
         &mut self,
         label: &[u8],
-        context_type: ContextType<CipherSuite>,
+        context_type: &ContextType<CipherSuite>,
     ) -> Result<HashOutput<CipherSuite>, TlsError> {
         self.hkdf.expand_label_hash(label, context_type)
     }
 
     fn derived(&mut self) -> Result<(), TlsError> {
-        self.secret = self.derive_secret(b"derived", ContextType::empty_hash())?;
+        self.secret = self.derive_secret(b"derived", &ContextType::empty_hash())?;
         Ok(())
     }
 }
@@ -150,18 +155,18 @@ where
     }
 
     #[inline]
-    pub fn get_key(&self) -> Result<&KeyArray<CipherSuite>, TlsError> {
-        Ok(&self.key)
+    pub fn get_key(&self) -> &KeyArray<CipherSuite> {
+        &self.key
     }
 
     #[inline]
-    pub fn get_iv(&self) -> Result<&IvArray, TlsError> {
-        Ok(&self.iv)
+    pub fn get_iv(&self) -> &IvArray {
+        &self.iv
     }
 
-    pub fn get_nonce(&self) -> Result<IvArray, TlsError> {
-        let iv = self.get_iv()?;
-        Ok(KeySchedule::<CipherSuite>::get_nonce(self.counter, iv))
+    pub fn get_nonce(&self) -> IvArray {
+        let iv = self.get_iv();
+        KeySchedule::<CipherSuite>::get_nonce(self.counter, iv)
     }
 
     fn calculate_traffic_secret(
@@ -170,14 +175,14 @@ where
         shared: &mut SharedState<CipherSuite>,
         transcript_hash: &CipherSuite::Hash,
     ) -> Result<(), TlsError> {
-        let secret = shared.derive_secret(label, ContextType::transcript_hash(transcript_hash))?;
+        let secret = shared.derive_secret(label, &ContextType::transcript_hash(transcript_hash))?;
         let traffic_secret = Hkdf::<CipherSuite::Hash>::from_prk(secret.as_ref())?;
 
         self.traffic_secret.replace(traffic_secret);
         self.traffic_secret
-            .expand_label(b"key", ContextType::None, self.key.as_mut())?;
+            .expand_label(b"key", &ContextType::None, self.key.as_mut())?;
         self.traffic_secret
-            .expand_label(b"iv", ContextType::None, &mut self.iv)?;
+            .expand_label(b"iv", &ContextType::None, &mut self.iv)?;
         self.counter = 0;
         Ok(())
     }
@@ -215,6 +220,9 @@ where
     shared: SharedState<CipherSuite>,
     client_state: WriteKeySchedule<CipherSuite>,
     server_state: ReadKeySchedule<CipherSuite>,
+    /// `Derive-Secret(master secret, "exp master", ClientHello..server Finished)`, kept for [`KeySchedule::export`].
+    #[cfg(feature = "exporter")]
+    exporter_master: Option<HashOutput<CipherSuite>>,
 }
 
 impl<CipherSuite> KeySchedule<CipherSuite>
@@ -232,6 +240,8 @@ where
                 state: KeyScheduleState::new(),
                 transcript_hash: CipherSuite::Hash::new(),
             },
+            #[cfg(feature = "exporter")]
+            exporter_master: None,
         }
     }
 
@@ -265,7 +275,7 @@ where
             .client_state
             .state
             .traffic_secret
-            .expand_label_hash(b"finished", ContextType::None)?;
+            .expand_label_hash(b"finished", &ContextType::None)?;
 
         let mut hmac = <CipherSuite::Hash as TlsHash>::Hmac::new(key.as_ref());
         hmac.update(
@@ -297,7 +307,7 @@ where
 
         let binder_key = self
             .shared
-            .derive_secret(b"ext binder", ContextType::empty_hash())?;
+            .derive_secret(b"ext binder", &ContextType::empty_hash())?;
         self.client_state
             .binder_key
             .replace(Hkdf::<CipherSuite::Hash>::from_prk(binder_key.as_ref())?);
@@ -316,7 +326,31 @@ where
         self.shared.initialize(zero.as_ref());
 
         self.calculate_traffic_secrets(b"c ap traffic", b"s ap traffic")?;
+        // The transcript here ends at the server Finished, which is the context "exp master" needs.
+        #[cfg(feature = "exporter")]
+        {
+            self.exporter_master = Some(self.shared.derive_secret(
+                b"exp master",
+                &ContextType::transcript_hash(&self.server_state.transcript_hash),
+            )?);
+        }
         self.shared.derived()
+    }
+
+    /// TLS 1.3 exporter (RFC 8446 section 7.5): `HKDF-Expand-Label(Derive-Secret(exporter_master, label, ""),
+    /// "exporter", Hash(context), out.len())`. Only available once the handshake has completed.
+    #[cfg(feature = "exporter")]
+    pub fn export(&self, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), TlsError> {
+        let master = self
+            .exporter_master
+            .as_ref()
+            .ok_or(TlsError::InternalError)?;
+        let mut stage = Secret::<CipherSuite>::Uninitialized;
+        stage.replace(Hkdf::<CipherSuite::Hash>::from_prk(master.as_ref())?);
+        let derived = stage.expand_label_hash(label, &ContextType::empty_hash())?;
+        stage.replace(Hkdf::<CipherSuite::Hash>::from_prk(derived.as_ref())?);
+        let context_hash = <CipherSuite::Hash as TlsHash>::digest(context);
+        stage.expand_label(b"exporter", &ContextType::Hash(context_hash), out)
     }
 
     fn calculate_traffic_secrets(
@@ -364,11 +398,11 @@ where
         self.state.increment_counter();
     }
 
-    pub(crate) fn get_key(&self) -> Result<&KeyArray<CipherSuite>, TlsError> {
+    pub(crate) fn get_key(&self) -> &KeyArray<CipherSuite> {
         self.state.get_key()
     }
 
-    pub(crate) fn get_nonce(&self) -> Result<IvArray, TlsError> {
+    pub(crate) fn get_nonce(&self) -> IvArray {
         self.state.get_nonce()
     }
 
@@ -378,7 +412,7 @@ where
     ) -> Result<PskBinder<CipherSuite::Hash>, TlsError> {
         let key = self
             .binder_key
-            .expand_label_hash(b"finished", ContextType::None)?;
+            .expand_label_hash(b"finished", &ContextType::None)?;
 
         let mut hmac = <CipherSuite::Hash as TlsHash>::Hmac::new(key.as_ref());
         hmac.update(transcript_hash.clone().finalize().as_ref());
@@ -407,11 +441,11 @@ where
         &mut self.transcript_hash
     }
 
-    pub(crate) fn get_key(&self) -> Result<&KeyArray<CipherSuite>, TlsError> {
+    pub(crate) fn get_key(&self) -> &KeyArray<CipherSuite> {
         self.state.get_key()
     }
 
-    pub(crate) fn get_nonce(&self) -> Result<IvArray, TlsError> {
+    pub(crate) fn get_nonce(&self) -> IvArray {
         self.state.get_nonce()
     }
 
@@ -422,7 +456,7 @@ where
         let key = self
             .state
             .traffic_secret
-            .expand_label_hash(b"finished", ContextType::None)?;
+            .expand_label_hash(b"finished", &ContextType::None)?;
 
         let mut hmac = <CipherSuite::Hash as TlsHash>::Hmac::new(key.as_ref());
         hmac.update(
@@ -436,5 +470,22 @@ where
                 .as_ref(),
         );
         Ok(hmac.verify(finished.verify.as_ref()))
+    }
+
+    /// The `Finished` that a server holding the handshake secret sends for the current
+    /// transcript. A peer that chose its own key share can always make one.
+    #[cfg(test)]
+    pub(crate) fn server_finished(&self) -> Result<Finished<CipherSuite::Hash>, TlsError> {
+        let key = self
+            .state
+            .traffic_secret
+            .expand_label_hash(b"finished", &ContextType::None)?;
+        let hash = self.transcript_hash.clone().finalize();
+        let mut hmac = <CipherSuite::Hash as TlsHash>::Hmac::new(key.as_ref());
+        hmac.update(hash.as_ref());
+        Ok(Finished {
+            verify: hmac.finalize(),
+            hash: Some(hash),
+        })
     }
 }

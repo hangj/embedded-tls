@@ -1,15 +1,10 @@
-#[cfg(not(feature = "x25519"))]
-use embassy_crypto::p256::{PublicKey, SecretKey};
-#[cfg(feature = "x25519")]
-use embassy_crypto::x25519::{PublicKey, SecretKey};
 use heapless::Vec;
-#[cfg(feature = "mlkem")]
-use ml_kem::{Decapsulate, DecapsulationKey, MlKem768};
 
 use crate::cipher_suites::CipherSuite;
 use crate::extensions::extension_data::key_share::KeyShareEntry;
 use crate::extensions::extension_data::supported_groups::NamedGroup;
 use crate::extensions::messages::ServerHelloExtension;
+use crate::key_exchange::KeyExchange;
 use crate::parse_buffer::ParseBuffer;
 use crate::{TlsError, unused};
 
@@ -58,60 +53,69 @@ impl<'a> ServerHello<'a> {
         })
     }
 
-    /// The ECDH shared secret between our ephemeral key and the server's key share.
-    pub fn calculate_shared_secret(
-        &self,
-        secret: &SecretKey,
-        #[cfg(feature = "mlkem")] _kem: &DecapsulationKey<MlKem768>,
-    ) -> Option<Vec<u8, 64>> {
-        let server_key_share = self.key_share()?;
-        match server_key_share.group {
-            #[cfg(not(feature = "x25519"))]
-            NamedGroup::Secp256r1 => {
-                let server_public_key =
-                    PublicKey::from_sec1(server_key_share.opaque.try_into().ok()?).ok()?;
-                let shared = secret.diffie_hellman(&server_public_key).ok()?;
-                Vec::from_slice(shared.as_bytes()).ok()
-            }
-            #[cfg(all(not(feature = "x25519"), feature = "mlkem"))]
-            NamedGroup::SecP256r1MLKEM768 => {
-                let mut server_public_key_bytes = [0u8; 65];
-                server_public_key_bytes.copy_from_slice(&server_key_share.opaque[..65]);
-                let server_public_key = PublicKey::from_bytes(&server_public_key_bytes);
-                let pubkey_secret = secret.diffie_hellman(&server_public_key).ok()?;
-                let decap_secret = _kem
-                    .decapsulate_slice(&server_key_share.opaque[65..])
-                    .ok()?;
-                let mut hybrid = Vec::new();
-                hybrid.extend_from_slice(pubkey_secret.as_bytes()).ok()?; // 32 bytes X coordinate
-                hybrid.extend_from_slice(&decap_secret).ok()?;
-                Some(hybrid)
-            }
-            #[cfg(feature = "x25519")]
-            NamedGroup::X25519 => {
-                let server_public_key =
-                    PublicKey::from_bytes(server_key_share.opaque.try_into().ok()?);
-                let shared = secret.diffie_hellman(&server_public_key).ok()?;
-                Vec::from_slice(shared.as_bytes()).ok()
-            }
-            #[cfg(all(feature = "x25519", feature = "mlkem"))]
-            NamedGroup::X25519MLKEM768 => {
-                let mut server_public_key_bytes = [0u8; 32];
-                server_public_key_bytes.copy_from_slice(&server_key_share.opaque[1088..]);
-                let server_public_key = PublicKey::from_bytes(&server_public_key_bytes);
-                let pubkey_secret = secret.diffie_hellman(&server_public_key).ok()?;
-                let decap_secret = _kem
-                    .decapsulate_slice(&server_key_share.opaque[..1088])
-                    .ok()?;
-                let mut hybrid = Vec::new();
-                hybrid.extend_from_slice(&decap_secret).ok()?;
-                hybrid.extend_from_slice(pubkey_secret.as_bytes()).ok()?;
-                Some(hybrid)
-            }
-            g => {
-                warn!("Unknown group: {:?}", g);
+    /// The index of the pre-shared key identity the server selected, or `None` when it selected
+    /// none. A selected pre-shared key authenticates the server in place of a certificate.
+    pub fn selected_psk_identity(&self) -> Option<u16> {
+        self.extensions.iter().find_map(|e| {
+            if let ServerHelloExtension::PreSharedKey(psk) = e {
+                Some(psk.selected_identity)
+            } else {
                 None
             }
+        })
+    }
+
+    /// The secret shared with the server, or `None` when the client did not offer the group of the
+    /// server's key share or the share is missing or malformed.
+    pub fn calculate_shared_secret(&self, key_exchange: &KeyExchange) -> Option<Vec<u8, 64>> {
+        let share = self.key_share()?;
+        let mut secret = Vec::new();
+        match share.group {
+            #[cfg(feature = "key-share-x25519-mlkem768")]
+            NamedGroup::X25519MLKEM768 => {
+                let (ciphertext, public_key) = share
+                    .opaque
+                    .split_at_checked(embassy_crypto::ml_kem::Ciphertext::CIPHERTEXT_SIZE)?;
+                let ml_kem = key_exchange.decapsulate(ciphertext)?;
+                let x25519 = key_exchange.x25519(public_key)?;
+                secret.extend_from_slice(ml_kem.as_bytes()).ok()?;
+                secret.extend_from_slice(x25519.as_bytes()).ok()?;
+            }
+            #[cfg(feature = "key-share-p256-mlkem768")]
+            NamedGroup::SecP256r1MLKEM768 => {
+                let (public_key, ciphertext) = share
+                    .opaque
+                    .split_at_checked(embassy_crypto::p256::SEC1_SIZE)?;
+                let p256 = key_exchange.p256(public_key)?;
+                let ml_kem = key_exchange.decapsulate(ciphertext)?;
+                secret.extend_from_slice(p256.as_bytes()).ok()?;
+                secret.extend_from_slice(ml_kem.as_bytes()).ok()?;
+            }
+            #[cfg(feature = "key-share-x25519")]
+            NamedGroup::X25519 => {
+                let x25519 = key_exchange.x25519(share.opaque)?;
+                secret.extend_from_slice(x25519.as_bytes()).ok()?;
+            }
+            #[cfg(feature = "key-share-p256")]
+            NamedGroup::Secp256r1 => {
+                let p256 = key_exchange.p256(share.opaque)?;
+                secret.extend_from_slice(p256.as_bytes()).ok()?;
+            }
+            #[cfg(feature = "key-share-p384")]
+            NamedGroup::Secp384r1 => {
+                let public_key = share.opaque.try_into().ok()?;
+                let public_key = embassy_crypto::p384::PublicKey::from_sec1(public_key).ok()?;
+                let p384 = key_exchange.p384.diffie_hellman(&public_key).ok()?;
+                secret.extend_from_slice(p384.as_bytes()).ok()?;
+            }
+            group => {
+                warn!(
+                    "The server selected a group that was not offered: {:?}",
+                    group
+                );
+                return None;
+            }
         }
+        Some(secret)
     }
 }

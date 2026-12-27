@@ -96,8 +96,7 @@ where
     }
 
     pub(crate) fn encode(&self, buf: &mut CryptoBuffer<'_>) -> Result<(), TlsError> {
-        buf.push(self.handshake_type() as u8)
-            .map_err(|_| TlsError::EncodeError)?;
+        buf.push(self.handshake_type() as u8)?;
 
         buf.with_u24_length(|buf| self.encode_inner(buf))
     }
@@ -135,21 +134,6 @@ pub enum ServerHandshake<'a, CipherSuite: TlsCipherSuite> {
     Finished(Finished<CipherSuite::Hash>),
 }
 
-impl<CipherSuite: TlsCipherSuite> ServerHandshake<'_, CipherSuite> {
-    #[allow(dead_code)]
-    pub fn handshake_type(&self) -> HandshakeType {
-        match self {
-            ServerHandshake::ServerHello(_) => HandshakeType::ServerHello,
-            ServerHandshake::EncryptedExtensions(_) => HandshakeType::EncryptedExtensions,
-            ServerHandshake::NewSessionTicket(_) => HandshakeType::NewSessionTicket,
-            ServerHandshake::Certificate(_) => HandshakeType::Certificate,
-            ServerHandshake::CertificateRequest(_) => HandshakeType::CertificateRequest,
-            ServerHandshake::CertificateVerify(_) => HandshakeType::CertificateVerify,
-            ServerHandshake::Finished(_) => HandshakeType::Finished,
-        }
-    }
-}
-
 impl<CipherSuite: TlsCipherSuite> Debug for ServerHandshake<'_, CipherSuite> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -165,7 +149,7 @@ impl<CipherSuite: TlsCipherSuite> Debug for ServerHandshake<'_, CipherSuite> {
 }
 
 #[cfg(feature = "defmt")]
-impl<'a, CipherSuite: TlsCipherSuite> defmt::Format for ServerHandshake<'a, CipherSuite> {
+impl<CipherSuite: TlsCipherSuite> defmt::Format for ServerHandshake<'_, CipherSuite> {
     fn format(&self, f: defmt::Formatter<'_>) {
         match self {
             ServerHandshake::ServerHello(inner) => defmt::write!(f, "{}", inner),

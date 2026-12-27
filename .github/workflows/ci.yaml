@@ -23,7 +23,23 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run `cargo ${{ matrix.subcmd }}` for library
-        run: cargo ${{ matrix.subcmd }} --features webpki
+        run: cargo ${{ matrix.subcmd }} --features webpki,rustpki,signature-rsa,signature-p256,signature-p384,signature-ed25519
+
+  key-share-ci:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The test server has no hybrid groups, so a hybrid alone runs only the library tests.
+        args:
+          - --lib --no-default-features --features std,signature-p256,key-share-x25519-mlkem768
+          - --lib --no-default-features --features std,signature-p256,key-share-p256-mlkem768
+          - --features key-share-x25519-mlkem768,key-share-p256-mlkem768,key-share-x25519,key-share-p256,key-share-p384
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the key exchange tests
+        run: cargo test ${{ matrix.args }}
 
   example-ci:
     runs-on: ubuntu-latest

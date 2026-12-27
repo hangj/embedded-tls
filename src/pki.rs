@@ -1,53 +1,65 @@
 #[cfg(not(any(
-    feature = "p256",
-    feature = "p384",
-    feature = "ed25519",
-    feature = "rsa"
+    feature = "signature-p256",
+    feature = "signature-p384",
+    feature = "signature-ed25519",
+    feature = "signature-rsa"
 )))]
 compile_error!(
-    "the `rustpki` feature needs at least one signature algorithm feature: `p256`, `p384`, `ed25519` or `rsa`"
+    "the `rustpki` feature needs at least one signature algorithm feature: `signature-p256`, `signature-p384`, `signature-ed25519` or `signature-rsa`"
 );
 
 use crate::TlsError;
 use crate::config::{Certificate, TlsCipherSuite, TlsClock, TlsVerifier};
-#[cfg(feature = "p256")]
+#[cfg(feature = "signature-p256")]
 use crate::crypto::verify_ecdsa_p256;
-#[cfg(feature = "p384")]
+#[cfg(feature = "signature-p384")]
 use crate::crypto::verify_ecdsa_p384;
-#[cfg(feature = "ed25519")]
+#[cfg(feature = "signature-ed25519")]
 use crate::crypto::verify_ed25519;
 use crate::crypto::{TlsHash, certificate_verify_message};
-#[cfg(feature = "p256")]
+#[cfg(feature = "signature-p256")]
 use crate::der_certificate::ECDSA_SHA256;
-#[cfg(feature = "p384")]
+#[cfg(feature = "signature-p384")]
 use crate::der_certificate::ECDSA_SHA384;
-#[cfg(feature = "ed25519")]
+#[cfg(feature = "signature-ed25519")]
 use crate::der_certificate::ED25519;
 use crate::der_certificate::{
     DecodedCertificate, HOSTNAME_MAXLEN, MAX_SAN_DNS_NAMES, Time, extract_san_dns_names,
     try_extract_subject_common_name,
 };
-#[cfg(feature = "rsa")]
+#[cfg(feature = "signature-rsa")]
 use crate::der_certificate::{RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512};
+
 use crate::extensions::extension_data::signature_algorithms::SignatureScheme;
 use crate::handshake::{
     certificate::{
         Certificate as OwnedCertificate, CertificateEntryRef, CertificateRef as ServerCertificate,
-        MAX_CERTIFICATE_ENTRIES,
     },
     certificate_verify::CertificateVerifyRef,
 };
 use crate::parse_buffer::ParseError;
 use core::marker::PhantomData;
-#[cfg(feature = "defmt")]
-use defmt::Debug2Format;
 use der::Decode;
+#[cfg(feature = "signature-rsa")]
+use rsa::{
+    PublicKey,
+    pkcs1::DecodeRsaPublicKey,
+    pkcs1v15, pss,
+    sha2::{Sha256, Sha384, Sha512},
+    signature::Verifier,
+};
 
 pub struct CertificateNames {
     pub common_name: Option<heapless::String<HOSTNAME_MAXLEN>>,
     pub san_dns_names: heapless::Vec<heapless::String<HOSTNAME_MAXLEN>, MAX_SAN_DNS_NAMES>,
 }
 
+/// Verifies that the trusted root signed the server's certificate directly, with code written
+/// for this crate on `RustCrypto`. It checks no chain, and ignores the other certificates the
+/// server sends. It matches DNS names only, not IP addresses.
+///
+/// The verifier keeps a copy of the whole Certificate message until it checks the
+/// `CertificateVerify` signature, so `CERT_SIZE` must hold every certificate the server sends.
 pub struct CertVerifier<'a, CipherSuite, Clock, const CERT_SIZE: usize>
 where
     Clock: TlsClock,
@@ -105,10 +117,7 @@ where
         // (RFC9846, Section 4.5.1):
         //
         // "The sender's certificate MUST come in the first CertificateEntry in the list."
-        let (end_entity, chain) = cert
-            .entries
-            .split_first()
-            .ok_or(TlsError::InvalidCertificate)?;
+        let end_entity = cert.entries.first().ok_or(TlsError::InvalidCertificate)?;
 
         // (RFC9846, Section 4.5.1)
         //
@@ -120,89 +129,27 @@ where
             CertificateEntryRef::RawPublicKey(_) => return Err(TlsError::DecodeError),
         };
 
-        let mut candidates = heapless::Vec::<_, MAX_CERTIFICATE_ENTRIES>::new();
-        for entry in chain {
-            // See above, certificates should be X.509
-            let CertificateEntryRef::X509(der) = entry else {
-                continue;
-            };
-            let candidate = match ParsedCertificate::from_der(der) {
-                Ok(candidate) => candidate,
-                Err(err) => {
-                    warn!("Invalid certificate {:?}", err);
-                    // Ignore invalid certificates
-                    continue;
-                }
-            };
-
-            // Validate certificate time if we have a clock
-            match now {
-                Some(time) => {
-                    if !is_valid_at(&candidate.decoded, time) {
-                        warn!("Certificate is not valid at time {}", time);
-                        continue;
-                    }
-                }
-                None => warn!("No time provided, could not check certificate's validity"),
-            }
-
-            candidates
-                .push(candidate)
-                .map_err(|_| TlsError::InsufficientSpace)?;
-        }
-
-        // The CA is the first trusted cert.
-        // Every certificate in the chain becomes trusted if it can be certified by any already
-        // trusted certificate.
-        let mut trusted_certs = heapless::Vec::<_, MAX_CERTIFICATE_ENTRIES>::new();
-        trusted_certs
-            .push(ca)
-            .map_err(|_| TlsError::InsufficientSpace)?;
-
-        // (RFC9846, Section 4.5.1):
-        //
-        // "implementations SHOULD be prepared to handle potentially extraneous
+        // The verifier does not check that a certificate may act as a CA, so it trusts only the
+        // configured CA, and ignores the other certificates the server sends. (RFC9846, Section
+        // 4.5.1): "implementations SHOULD be prepared to handle potentially extraneous
         // certificates and arbitrary orderings from any TLS version"
-        loop {
-            let trusted_before = trusted_certs.len();
-
-            let mut idx = 0;
-            while idx < candidates.len() {
-                match certified_by_any(&trusted_certs, &candidates[idx]) {
-                    CertificateVerification::Certifies => {
-                        let certificate = candidates.swap_remove(idx);
-                        trusted_certs
-                            .push(certificate)
-                            .map_err(|_| TlsError::InsufficientSpace)?;
-                    }
-                    // A failure to validate an intermediate certificate can be ignored
-                    // (see note above).
-                    CertificateVerification::DoesNotCertify => idx += 1,
-                }
-            }
-
-            if trusted_certs.len() == trusted_before {
-                break;
-            }
-        }
-
-        // Now that we know what certificates we trust, validate that the end-entity certificate:
+        //
+        // Validate that the end-entity certificate:
         // 1. Is valid
-        match now {
-            Some(time) => {
-                if !is_valid_at(&end_entity.decoded, time) {
-                    error!("End-entity certificate is outside of its validity period");
-                    return Err(TlsError::InvalidCertificate);
-                }
+        if let Some(time) = now {
+            if !is_valid_at(&end_entity.decoded, time) {
+                error!("End-entity certificate is outside of its validity period");
+                return Err(TlsError::InvalidCertificate);
             }
-            None => warn!("No time provided, could not check end-entity certificate's validity"),
+        } else {
+            warn!("No time provided, could not check end-entity certificate's validity");
         }
 
-        // 2. Is certified by any of the trusted certificates
-        match certified_by_any(&trusted_certs, &end_entity) {
-            CertificateVerification::Certifies => (),
-            CertificateVerification::DoesNotCertify => {
-                error!("No trusted certificate certifies the end-entity certificate");
+        // 2. Is certified by the CA
+        match verify_certificate(&ca, &end_entity) {
+            Ok(CertificateVerification::Certifies) => (),
+            Ok(CertificateVerification::DoesNotCertify) | Err(_) => {
+                error!("The CA does not certify the end-entity certificate");
                 return Err(TlsError::InvalidCertificate);
             }
         }
@@ -219,7 +166,7 @@ where
             names.common_name, names.san_dns_names
         );
 
-        if !tls_hostname_match(&names, &self.host) {
+        if !tls_hostname_match(&names, self.host.as_deref()) {
             error!(
                 "Hostname ({:?}) does not match certificate names (CN={:?}, SANs={:?})",
                 self.host, names.common_name, names.san_dns_names
@@ -250,12 +197,9 @@ fn verify_signature(
     certificate: &ServerCertificate,
     verify: &CertificateVerifyRef,
 ) -> Result<(), TlsError> {
-    let certificate =
-        if let Some(CertificateEntryRef::X509(certificate)) = certificate.entries.first() {
-            certificate
-        } else {
-            return Err(TlsError::DecodeError);
-        };
+    let Some(CertificateEntryRef::X509(certificate)) = certificate.entries.first() else {
+        return Err(TlsError::DecodeError);
+    };
 
     let certificate =
         DecodedCertificate::from_der(certificate).map_err(|_| TlsError::DecodeError)?;
@@ -268,67 +212,44 @@ fn verify_signature(
         .ok_or(TlsError::DecodeError)?;
 
     let verified = match verify.signature_scheme {
-        #[cfg(feature = "p256")]
+        #[cfg(feature = "signature-p256")]
         SignatureScheme::EcdsaSecp256r1Sha256 => {
             verify_ecdsa_p256(public_key, message, verify.signature).is_ok()
         }
-        #[cfg(feature = "p384")]
+        #[cfg(feature = "signature-p384")]
         SignatureScheme::EcdsaSecp384r1Sha384 => {
             verify_ecdsa_p384(public_key, message, verify.signature).is_ok()
         }
-        #[cfg(feature = "ed25519")]
+        #[cfg(feature = "signature-ed25519")]
         SignatureScheme::Ed25519 => verify_ed25519(public_key, message, verify.signature).is_ok(),
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "signature-rsa")]
         SignatureScheme::RsaPssRsaeSha256 => {
-            use rsa::sha2::Sha256;
-            use rsa::{
-                RsaPublicKey,
-                pkcs1::DecodeRsaPublicKey,
-                pss::{Signature, VerifyingKey},
-                signature::Verifier,
-            };
-
-            let der_pubkey = RsaPublicKey::from_pkcs1_der(public_key).unwrap();
-            let verifying_key = VerifyingKey::<Sha256>::from(der_pubkey);
+            let der_pubkey =
+                PublicKey::from_pkcs1_der(public_key).map_err(|_| TlsError::DecodeError)?;
+            let verifying_key = pss::VerifyingKey::<Sha256>::from(der_pubkey);
 
             let signature =
-                Signature::try_from(verify.signature).map_err(|_| TlsError::DecodeError)?;
+                pss::Signature::try_from(verify.signature).map_err(|_| TlsError::DecodeError)?;
             verifying_key.verify(message, &signature).is_ok()
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "signature-rsa")]
         SignatureScheme::RsaPssRsaeSha384 => {
-            use rsa::sha2::Sha384;
-            use rsa::{
-                RsaPublicKey,
-                pkcs1::DecodeRsaPublicKey,
-                pss::{Signature, VerifyingKey},
-                signature::Verifier,
-            };
-
             let der_pubkey =
-                RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| TlsError::DecodeError)?;
-            let verifying_key = VerifyingKey::<Sha384>::from(der_pubkey);
+                PublicKey::from_pkcs1_der(public_key).map_err(|_| TlsError::DecodeError)?;
+            let verifying_key = pss::VerifyingKey::<Sha384>::from(der_pubkey);
 
             let signature =
-                Signature::try_from(verify.signature).map_err(|_| TlsError::DecodeError)?;
+                pss::Signature::try_from(verify.signature).map_err(|_| TlsError::DecodeError)?;
             verifying_key.verify(message, &signature).is_ok()
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "signature-rsa")]
         SignatureScheme::RsaPssRsaeSha512 => {
-            use rsa::sha2::Sha512;
-            use rsa::{
-                RsaPublicKey,
-                pkcs1::DecodeRsaPublicKey,
-                pss::{Signature, VerifyingKey},
-                signature::Verifier,
-            };
-
             let der_pubkey =
-                RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| TlsError::DecodeError)?;
-            let verifying_key = VerifyingKey::<Sha512>::from(der_pubkey);
+                PublicKey::from_pkcs1_der(public_key).map_err(|_| TlsError::DecodeError)?;
+            let verifying_key = pss::VerifyingKey::<Sha512>::from(der_pubkey);
 
             let signature =
-                Signature::try_from(verify.signature).map_err(|_| TlsError::DecodeError)?;
+                pss::Signature::try_from(verify.signature).map_err(|_| TlsError::DecodeError)?;
             verifying_key.verify(message, &signature).is_ok()
         }
         _ => {
@@ -347,14 +268,14 @@ fn verify_signature(
     Ok(())
 }
 
-fn get_certificate_tlv_bytes<'a>(input: &[u8]) -> der::Result<&[u8]> {
+fn get_certificate_tlv_bytes(input: &[u8]) -> der::Result<&[u8]> {
     use der::{Decode, Reader, SliceReader};
 
     let mut reader = SliceReader::new(input)?;
     let top_header = der::Header::decode(&mut reader)?;
     top_header.tag().assert_eq(der::Tag::Sequence)?;
 
-    let header = der::Header::peek(&mut reader)?;
+    let header = der::Header::peek(&reader)?;
     header.tag().assert_eq(der::Tag::Sequence)?;
 
     reader.tlv_bytes()
@@ -378,8 +299,7 @@ impl<'a> ParsedCertificate<'a> {
     fn from_der(der: &'a [u8]) -> Result<Self, TlsError> {
         let decoded = DecodedCertificate::from_der(der).map_err(|err| {
             #[cfg(feature = "defmt")]
-            warn!("Failed to decode certificate: {:?}", Debug2Format(&err));
-            #[cfg(not(feature = "defmt"))]
+            let err = defmt::Debug2Format(&err);
             warn!("Failed to decode certificate: {:?}", err);
             TlsError::DecodeError
         })?;
@@ -403,31 +323,6 @@ enum CertificateVerification {
 fn is_valid_at(certificate: &DecodedCertificate, now: u64) -> bool {
     let validity = &certificate.tbs_certificate.validity;
     get_cert_time(&validity.not_before) <= now && now <= get_cert_time(&validity.not_after)
-}
-
-/// Checks whether any of the `trusted_certs` directly certifies `certificate`.
-fn certified_by_any(
-    trusted_certs: &[ParsedCertificate<'_>],
-    certificate: &ParsedCertificate<'_>,
-) -> CertificateVerification {
-    // (RFC9846, Section 4.5.1)
-    //
-    // "Each following certificate SHOULD directly certify the one immediately preceding it."
-    //
-    // .. so we start with the most recently added certificate :)
-    for trusted in trusted_certs.iter().rev() {
-        match verify_certificate(trusted, certificate) {
-            Ok(CertificateVerification::Certifies) => {
-                return CertificateVerification::Certifies;
-            }
-            Ok(CertificateVerification::DoesNotCertify) => {}
-            Err(err) => {
-                debug!("Failed to verify certificate: {}", err);
-            }
-        }
-    }
-
-    CertificateVerification::DoesNotCertify
 }
 
 /// Checks that a `verifier` directly certifies a `certificate`.
@@ -467,8 +362,8 @@ fn verify_certificate(
     let certificate_data = certificate.tbs_der;
 
     // Verifier's signature over certificate must verify with the verifier's public key
-    let verified = match certificate_parsed.signature_algorithm {
-        #[cfg(feature = "p256")]
+    let verification_success = match certificate_parsed.signature_algorithm {
+        #[cfg(feature = "signature-p256")]
         ECDSA_SHA256 => {
             let signature = certificate_parsed
                 .signature
@@ -477,7 +372,7 @@ fn verify_certificate(
 
             verify_ecdsa_p256(verifier_public_key, certificate_data, signature).is_ok()
         }
-        #[cfg(feature = "p384")]
+        #[cfg(feature = "signature-p384")]
         ECDSA_SHA384 => {
             let signature = certificate_parsed
                 .signature
@@ -486,7 +381,7 @@ fn verify_certificate(
 
             verify_ecdsa_p384(verifier_public_key, certificate_data, signature).is_ok()
         }
-        #[cfg(feature = "ed25519")]
+        #[cfg(feature = "signature-ed25519")]
         ED25519 => {
             let signature = certificate_parsed
                 .signature
@@ -495,53 +390,13 @@ fn verify_certificate(
 
             verify_ed25519(verifier_public_key, certificate_data, signature).is_ok()
         }
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "signature-rsa")]
         a if a == RSA_PKCS1_SHA256 => {
-            use rsa::sha2::Sha256;
-            use rsa::{
-                pkcs1::DecodeRsaPublicKey,
-                pkcs1v15::{Signature, VerifyingKey},
-                signature::Verifier,
-            };
-
-            let verifying_key = VerifyingKey::<Sha256>::from_pkcs1_der(verifier_public_key)
-                .map_err(|e| {
-                    #[cfg(feature = "defmt")]
-                    error!("VerifyingKey: {:?}", Debug2Format(&e));
-                    #[cfg(not(feature = "defmt"))]
-                    error!("VerifyingKey: {}", e);
-                    TlsError::DecodeError
-                })?;
-
-            let signature = Signature::try_from(
-                certificate_parsed
-                    .signature
-                    .as_bytes()
-                    .ok_or(TlsError::ParseError(ParseError::InvalidData))?,
-            )
-            .map_err(|e| {
-                #[cfg(feature = "defmt")]
-                error!("Signature: {:?}", Debug2Format(&e));
-                #[cfg(not(feature = "defmt"))]
-                error!("Signature: {}", e);
-                TlsError::ParseError(ParseError::InvalidData)
-            })?;
-
-            verifying_key.verify(certificate_data, &signature).is_ok()
-        }
-        #[cfg(feature = "rsa")]
-        a if a == RSA_PKCS1_SHA384 => {
-            use rsa::sha2::Sha384;
-            use rsa::{
-                pkcs1::DecodeRsaPublicKey,
-                pkcs1v15::{Signature, VerifyingKey},
-                signature::Verifier,
-            };
-
-            let verifying_key = VerifyingKey::<Sha384>::from_pkcs1_der(verifier_public_key)
+            let verifying_key = rsa::PublicKey::from_pkcs1_der(verifier_public_key)
+                .map(pkcs1v15::VerifyingKey::<Sha256>::new)
                 .map_err(|_| TlsError::DecodeError)?;
 
-            let signature = Signature::try_from(
+            let signature = pkcs1v15::Signature::try_from(
                 certificate_parsed
                     .signature
                     .as_bytes()
@@ -551,19 +406,29 @@ fn verify_certificate(
 
             verifying_key.verify(certificate_data, &signature).is_ok()
         }
-        #[cfg(feature = "rsa")]
-        a if a == RSA_PKCS1_SHA512 => {
-            use rsa::sha2::Sha512;
-            use rsa::{
-                pkcs1::DecodeRsaPublicKey,
-                pkcs1v15::{Signature, VerifyingKey},
-                signature::Verifier,
-            };
-
-            let verifying_key = VerifyingKey::<Sha512>::from_pkcs1_der(verifier_public_key)
+        #[cfg(feature = "signature-rsa")]
+        a if a == RSA_PKCS1_SHA384 => {
+            let verifying_key = rsa::PublicKey::from_pkcs1_der(verifier_public_key)
+                .map(pkcs1v15::VerifyingKey::<Sha384>::new)
                 .map_err(|_| TlsError::DecodeError)?;
 
-            let signature = Signature::try_from(
+            let signature = pkcs1v15::Signature::try_from(
+                certificate_parsed
+                    .signature
+                    .as_bytes()
+                    .ok_or(TlsError::ParseError(ParseError::InvalidData))?,
+            )
+            .map_err(|_| TlsError::ParseError(ParseError::InvalidData))?;
+
+            verifying_key.verify(certificate_data, &signature).is_ok()
+        }
+        #[cfg(feature = "signature-rsa")]
+        a if a == RSA_PKCS1_SHA512 => {
+            let verifying_key = rsa::PublicKey::from_pkcs1_der(verifier_public_key)
+                .map(pkcs1v15::VerifyingKey::<Sha512>::new)
+                .map_err(|_| TlsError::DecodeError)?;
+
+            let signature = pkcs1v15::Signature::try_from(
                 certificate_parsed
                     .signature
                     .as_bytes()
@@ -582,9 +447,10 @@ fn verify_certificate(
         }
     };
 
-    match verified {
-        true => Ok(CertificateVerification::Certifies),
-        false => Ok(CertificateVerification::DoesNotCertify),
+    if verification_success {
+        Ok(CertificateVerification::Certifies)
+    } else {
+        Ok(CertificateVerification::DoesNotCertify)
     }
 }
 
@@ -593,15 +459,9 @@ fn verify_certificate(
 /// Per RFC 6125 Section 6.4.4, if the certificate contains Subject Alternative
 /// Names (SANs), only the SANs are used for matching and the Common Name (CN)
 /// is ignored. If no SANs are present, the CN is used as a fallback.
-fn tls_hostname_match(
-    names: &CertificateNames,
-    hostname: &Option<heapless::String<HOSTNAME_MAXLEN>>,
-) -> bool {
-    let hostname = match hostname.as_ref() {
-        Some(h) => h,
-        None => {
-            return names.common_name.is_none() && names.san_dns_names.is_empty();
-        }
+fn tls_hostname_match(names: &CertificateNames, hostname: Option<&str>) -> bool {
+    let Some(hostname) = hostname else {
+        return names.common_name.is_none() && names.san_dns_names.is_empty();
     };
 
     for san in &names.san_dns_names {
@@ -649,7 +509,7 @@ fn tls_hostname_match_impl(cn: &[u8], host: &[u8]) -> bool {
             return false;
         }
         for i in 0..cn.len() {
-            if cn[i].to_ascii_lowercase() != host[i].to_ascii_lowercase() {
+            if !cn[i].eq_ignore_ascii_case(&host[i]) {
                 return false;
             }
         }
@@ -671,16 +531,8 @@ fn tls_hostname_match_impl(cn: &[u8], host: &[u8]) -> bool {
     }
 
     let suffix = &cn[2..];
-    let mut dot_idx = None;
-    for i in 0..host.len() {
-        if host[i] == b'.' {
-            dot_idx = Some(i);
-            break;
-        }
-    }
-    let dot_idx = match dot_idx {
-        Some(i) => i,
-        None => return false,
+    let Some(dot_idx) = host.iter().position(|b| *b == b'.') else {
+        return false;
     };
     let host_suffix = &host[dot_idx + 1..];
 
@@ -689,7 +541,7 @@ fn tls_hostname_match_impl(cn: &[u8], host: &[u8]) -> bool {
     }
 
     for i in 0..suffix.len() {
-        if suffix[i].to_ascii_lowercase() != host_suffix[i].to_ascii_lowercase() {
+        if !suffix[i].eq_ignore_ascii_case(&host_suffix[i]) {
             return false;
         }
     }
@@ -717,33 +569,62 @@ mod cert_verifier_tests {
         verifier.verify_certificate(&embassy_crypto::Sha256::new(), cert_chain)
     }
 
+    // The server sends [server_cert]. The configured CA signed server_cert.
+    #[test]
+    fn server_cert_signed_by_the_ca_is_accepted() {
+        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/server-cert.pem"));
+        let ca = pem_parser::pem_to_der(include_str!("../tests/data/ca-cert.pem"));
+
+        let result = verify(&ca, &[&server_cert]);
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
     // The server sends [server_cert, intermediate].
     //
     // - server_cert is signed by intermediate.
     // - intermediate is signed by the configured CA.
     //
-    // This is a happy-path test, that we can validate a valid cert chain.
+    // The verifier does not check that a certificate may act as a CA, so it trusts no
+    // intermediate, and only a certificate the CA signed directly passes.
     #[test]
-    fn server_cert_and_intermediate_are_accepted() {
+    fn server_cert_and_intermediate_are_rejected() {
         let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/im-server-cert.pem"));
         let intermediate = pem_parser::pem_to_der(include_str!("../tests/data/im-cert.pem"));
         let ca = pem_parser::pem_to_der(include_str!("../tests/data/ca-cert.pem"));
 
         let result = verify(&ca, &[&server_cert, &intermediate]);
-        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(matches!(result, Err(TlsError::InvalidCertificate)));
+    }
+
+    // The server sends [server_cert, client_cert].
+    //
+    // - server_cert is signed by client_cert.
+    // - client_cert is signed by the configured CA, and is not a CA.
+    //
+    // Anyone holding the key of a certificate the CA signed could otherwise issue a certificate
+    // for any server. client_cert has the CA's subject name, so server_cert's issuer names the
+    // CA and only the signature check can refuse it. Keep the names equal if the certificates
+    // are regenerated.
+    #[test]
+    fn server_cert_signed_by_a_non_ca_is_rejected() {
+        let server_cert =
+            pem_parser::pem_to_der(include_str!("../tests/data/forged-server-cert.pem"));
+        let client_cert = pem_parser::pem_to_der(include_str!("../tests/data/client-cert.pem"));
+        let ca = pem_parser::pem_to_der(include_str!("../tests/data/ca-cert.pem"));
+
+        let result = verify(&ca, &[&server_cert, &client_cert]);
+        assert!(matches!(result, Err(TlsError::InvalidCertificate)));
     }
 
     // The server sends [server_cert, intermediate, cross-signed CA].
     //
-    // - server_cert is signed by intermediate.
-    // - intermediate is signed by the configured CA.
+    // - server_cert is signed by the configured CA.
+    // - intermediate and the cross-signed CA are not needed.
     //
-    // At the end of the operation, the list of trusted certs is [ca, intermediate].
-    //
-    // This test ensures that the cross-signed CA is safely ignored by the verifier.
+    // This test ensures that the extra certificates are safely ignored by the verifier.
     #[test]
     fn extra_cross_signed_ca_is_ignored() {
-        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/im-server-cert.pem"));
+        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/server-cert.pem"));
         let intermediate = pem_parser::pem_to_der(include_str!("../tests/data/im-cert.pem"));
         let cross_signed_ca =
             pem_parser::pem_to_der(include_str!("../tests/data/ca-cross-signed-cert.pem"));
@@ -755,17 +636,13 @@ mod cert_verifier_tests {
 
     // The server sends [server_cert, other_root, client_cert, intermediate].
     //
-    // - server_cert is signed by intermediate.
-    // - intermediate is signed by the configured CA.
-    // - other_root and client_cert are what RFC 9846 calls "extraneous", not needed to reach the CA.
-    //
-    // At the end of the operation, the list of trusted certs is
-    // [ca, client_cert, intermediate].
+    // - server_cert is signed by the configured CA.
+    // - other_root, client_cert and intermediate are what RFC 9846 calls "extraneous".
     //
     // This test ensures that extraneous certificates, in any order, do not break cert verification.
     #[test]
     fn extraneous_intermediates_are_ignored() {
-        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/im-server-cert.pem"));
+        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/server-cert.pem"));
         let intermediate = pem_parser::pem_to_der(include_str!("../tests/data/im-cert.pem"));
         let other_root = pem_parser::pem_to_der(include_str!("../tests/data/other-root-cert.pem"));
         let client_cert = pem_parser::pem_to_der(include_str!("../tests/data/client-cert.pem"));
@@ -778,21 +655,19 @@ mod cert_verifier_tests {
         assert!(result.is_ok(), "{:?}", result.err());
     }
 
-    // The server sends [server_cert, garbage, intermediate].
+    // The server sends [server_cert, garbage].
     //
-    // - server_cert is signed by intermediate.
+    // - server_cert is signed by the configured CA.
     // - garbage is invalid DER and cannot be decoded at all.
-    // - intermediate is signed by the configured CA.
     //
     // This test ensures that a cert we cannot parse is ignored, for robustness.
     #[test]
     fn unparsable_certificate_is_ignored() {
-        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/im-server-cert.pem"));
-        let intermediate = pem_parser::pem_to_der(include_str!("../tests/data/im-cert.pem"));
+        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/server-cert.pem"));
         let garbage = b"this is not a certificate";
         let ca = pem_parser::pem_to_der(include_str!("../tests/data/ca-cert.pem"));
 
-        let result = verify(&ca, &[&server_cert, garbage, &intermediate]);
+        let result = verify(&ca, &[&server_cert, garbage]);
         assert!(result.is_ok(), "{:?}", result.err());
     }
 
@@ -808,6 +683,29 @@ mod cert_verifier_tests {
 
         let result = verify(&other_ca, &[&server_cert, &intermediate]);
         assert!(matches!(result, Err(TlsError::InvalidCertificate)));
+    }
+
+    // The scheme comes from the peer's CertificateVerify and the key from the server's
+    // certificate, so a peer can pair an RSA-PSS scheme with an ECDSA key.
+    #[cfg(feature = "signature-rsa")]
+    #[test]
+    fn certificate_verify_claiming_rsa_pss_for_an_ecdsa_key_is_rejected() {
+        let server_cert = pem_parser::pem_to_der(include_str!("../tests/data/server-cert.pem"));
+        let mut chain = ServerCertificate::with_context(&[]);
+        chain.add(CertificateEntryRef::X509(&server_cert)).unwrap();
+
+        for scheme in [
+            SignatureScheme::RsaPssRsaeSha256,
+            SignatureScheme::RsaPssRsaeSha384,
+            SignatureScheme::RsaPssRsaeSha512,
+        ] {
+            let verify = CertificateVerifyRef {
+                signature_scheme: scheme,
+                signature: &[0; 256],
+            };
+            let result = verify_signature(b"message", &chain, &verify);
+            assert!(matches!(result, Err(TlsError::DecodeError)), "{scheme:?}");
+        }
     }
 }
 

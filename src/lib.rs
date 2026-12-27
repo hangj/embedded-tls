@@ -1,6 +1,7 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 #![doc = include_str!("../README.md")]
 #![warn(clippy::pedantic)]
+#![allow(clippy::similar_names)] // I have my limits in resolving pedantic warnings.
 #![allow(
     clippy::module_name_repetitions,
     clippy::cast_possible_truncation,
@@ -24,6 +25,9 @@ use tokio::net::TcpStream;
 use embassy_crypto_rand as _;
 use embassy_crypto_rustcrypto as _;
 
+# #[cfg(not(feature = "signature-p256"))]
+# fn main() {}
+# #[cfg(feature = "signature-p256")]
 #[tokio::main]
 async fn main() {
     let stream = TcpStream::connect("google.com:443")
@@ -33,24 +37,62 @@ async fn main() {
     println!("TCP connection opened");
     let mut read_record_buffer = [0; 16384];
     let mut write_record_buffer = [0; 16384];
-    let config = TlsConfig::new().with_server_name("google.com").enable_rsa_signatures();
+    let config = TlsConfig::new().with_server_name("google.com");
     let mut tls: TlsConnection<_, Aes128GcmSha256> = TlsConnection::new(
         FromTokio::new(stream),
         &mut read_record_buffer,
         &mut write_record_buffer,
     );
 
-    // `NoVerify` skips server certificate verification, which is fine when using PSK or
-    // when just testing. Otherwise, pass a verifier such as `embedded_tls::webpki::CertVerifier`
-    // (std only) or `embedded_tls::pki::CertVerifier`.
-    tls.open(TlsContext::new(&config, NoVerify))
+    // `InsecureNoVerify` skips server certificate verification, which is fine when using PSK or
+    // when just testing. Otherwise, pass a verifier, as "Verifying the server" below shows.
+    tls.open(TlsContext::new(&config, InsecureNoVerify))
         .await
         .expect("error establishing TLS connection");
 
     println!("TLS session opened");
 }
 ```
+
+# Verifying the server
+
+Pass a certificate verifier to [`TlsContext::new`]:
+
+- `webpki::CertVerifier`, with the `webpki` feature, checks the server's chain against one
+  trusted root with rustls-webpki. It works without `std`.
+- `pki::CertVerifier`, with the `rustpki` feature, accepts only a server certificate that the
+  trusted root signed directly.
+- [`InsecureNoVerify`] skips verification. It is safe only when a pre-shared key authenticates
+  the server.
+
+The `signature-*` features choose the signatures that the verifier can check.
+
+```
+# #[cfg(not(all(feature = "webpki", feature = "std")))]
+# fn main() {}
+# #[cfg(all(feature = "webpki", feature = "std"))]
+# fn main() {
+use embedded_tls::webpki::CertVerifier;
+use embedded_tls::{Aes128GcmSha256, Certificate, TlsConfig, TlsContext};
+use std::time::SystemTime;
+
+// The trusted root certificate, DER encoded.
+# let root: &[u8] = &[];
+let config = TlsConfig::new().with_server_name("example.com");
+let verifier: CertVerifier<Aes128GcmSha256, SystemTime, 2048> =
+    CertVerifier::new(Certificate::X509(root));
+let context = TlsContext::new(&config, verifier);
+# let _ = context;
+# }
+```
+
+[`TlsConfig::with_server_name`] sets the name that the certificate must match. The verifier's
+`Clock` parameter gives the time for the certificate dates: see [`TlsClock`].
 */
+
+//! # Cargo features
+//!
+#![doc = document_features::document_features!()]
 
 // This mod MUST go first, so that the others see its macros.
 pub(crate) mod fmt;
@@ -70,6 +112,7 @@ pub mod crypto;
 mod extensions;
 pub mod flush_policy;
 mod handshake;
+mod key_exchange;
 mod key_schedule;
 mod parse_buffer;
 pub mod read_buffer;
@@ -100,6 +143,8 @@ pub enum TlsError {
     ConnectionClosed,
     Unimplemented,
     MissingHandshake,
+    MissingPsk,
+    MissingServerName,
     HandshakeAborted(alert::AlertLevel, alert::AlertDescription),
     AbortHandshake(alert::AlertLevel, alert::AlertDescription),
     IoError,

@@ -48,7 +48,7 @@ pub enum NamedGroup {
 }
 
 impl NamedGroup {
-    /// Try to convert a raw u16 to a known NamedGroup.
+    /// Try to convert a raw u16 to a known `NamedGroup`.
     pub fn of(raw: u16) -> Option<Self> {
         match raw {
             0x0017 => Some(Self::Secp256r1),
@@ -129,7 +129,6 @@ impl NamedGroup {
 
     pub fn encode(self, buf: &mut CryptoBuffer) -> Result<(), TlsError> {
         buf.push_u16(self.as_u16())
-            .map_err(|_| TlsError::EncodeError)
     }
 }
 
